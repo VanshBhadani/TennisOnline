@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Multiplayer Tennis</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+    <div id="game-container">
+        <div id="scoreboard">
+            <div class="player-score" id="p1-score">
+                <span class="label">PLAYER 1</span>
+                <span class="score" id="s1">0</span>
+            </div>
+            <div class="rally-counter">
+                <span class="label">RALLY</span>
+                <span class="count" id="rally">0</span>
+            </div>
+            <div class="player-score" id="p2-score">
+                <span class="label">PLAYER 2</span>
+                <span class="score" id="s2">0</span>
+            </div>
+        </div>
+
+        <canvas id="gameCanvas" width="500" height="1000"></canvas>
+
+        <div
+            style="position: absolute; top: 20px; right: 20px; background: rgba(255, 255, 255, 0.15); backdrop-filter: blur(10px); padding: 15px 20px; border-radius: 15px; border: 1px solid rgba(255, 255, 255, 0.3); box-shadow: 0 8px 32px rgba(0, 0, 0, 0.1); color: white; font-family: 'Segoe UI', sans-serif;">
+            <div style="font-size: 12px; font-weight: bold; margin-bottom: 8px; opacity: 0.9;">⌨️ CONTROLS</div>
+            <div style="font-size: 11px; opacity: 0.8; line-height: 1.6;">
+                <div>🕹️ <strong>WASD</strong> or <strong>Arrow Keys</strong> - Move</div>
+                <div>🎾 <strong>J</strong> - Light Attack (Control)</div>
+                <div>💥 <strong>K</strong> - Heavy Attack (Power)</div>
+                <div>⚡ <strong>SPACE</strong> - Normal Attack</div>
+            </div>
+        </div>
+
+        <div id="status-panel">
+            <p id="status-text">Connecting...</p>
+        </div>
+    </div>
+
+    <script src="/socket.io/socket.io.js"></script>
+    <script src="client.js"></script>
+</body>
+
+</html>
