@@ -8,6 +8,10 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 const PORT = process.env.PORT || 3000;
 
+// Tick rates
+const PHYSICS_HZ = 60;
+const BROADCAST_HZ = 30;
+
 // --- Enhanced Constants ---
 const COURT_WIDTH = 500;
 const COURT_HEIGHT = 1000;
@@ -20,6 +24,19 @@ const BOUNCE_DAMPING = 0.75;
 const AIR_DRAG = 0.98;
 const HIT_ZONE_RADIUS = 50;
 const MAX_BALL_SPEED = 15;
+
+// Shot tuning (more predictable "forward distance")
+const SHOT_PROFILES = {
+    light: { power: 8.0, arc: 6.0, dxScale: 5.0, dxJitter: 0.0 },
+    normal: { power: 10.5, arc: 5.0, dxScale: 6.0, dxJitter: 0.5 },
+    heavy: { power: 13.5, arc: 4.0, dxScale: 8.0, dxJitter: 1.5 }
+};
+
+const SERVE_PROFILES = {
+    light: { power: 11.0, tossZ: 70, tossDz: 10 },
+    normal: { power: 12.5, tossZ: 70, tossDz: 10 },
+    heavy: { power: 15.5, tossZ: 70, tossDz: 10 }
+};
 
 // Game State
 let players = {};
@@ -174,16 +191,21 @@ function checkScoring() {
     }
 }
 
-// Game Loop - 60Hz
+// Physics Loop - 60Hz
 setInterval(() => {
     updatePhysics();
+}, 1000 / PHYSICS_HZ);
+
+// Network Broadcast - 30Hz
+setInterval(() => {
     io.emit('gameState', {
         ball,
         players,
         serverPlayer,
-        rallyCount
+        rallyCount,
+        serverTime: Date.now()
     });
-}, 1000 / 60);
+}, 1000 / BROADCAST_HZ);
 
 // Socket Connection
 io.on('connection', (socket) => {
@@ -229,8 +251,16 @@ io.on('connection', (socket) => {
         const p = players[socket.id];
         if (!p) return;
 
-        p.x += data.dx * PLAYER_SPEED;
-        p.y += data.dy * PLAYER_SPEED;
+        const rawDx = data?.dx;
+        const rawDy = data?.dy;
+        if (!Number.isFinite(rawDx) || !Number.isFinite(rawDy)) return;
+
+        // Clamp to expected range (client sends normalized direction)
+        const dx = Math.max(-1, Math.min(1, rawDx));
+        const dy = Math.max(-1, Math.min(1, rawDy));
+
+        p.x += dx * PLAYER_SPEED;
+        p.y += dy * PLAYER_SPEED;
 
         // Boundaries
         p.x = Math.max(PLAYER_RADIUS, Math.min(COURT_WIDTH - PLAYER_RADIUS, p.x));
@@ -243,7 +273,7 @@ io.on('connection', (socket) => {
         }
 
         // Set animation
-        if (Math.abs(data.dx) > 0.1 || Math.abs(data.dy) > 0.1) {
+        if (Math.abs(dx) > 0.1 || Math.abs(dy) > 0.1) {
             p.animation = 'running';
         } else {
             p.animation = 'idle';
@@ -256,7 +286,10 @@ io.on('connection', (socket) => {
         const p = players[socket.id];
         if (!p) return;
 
-        const attackType = data.attackType || 'normal';
+        const requestedAttackType = (data && typeof data.attackType === 'string') ? data.attackType : 'normal';
+        const attackType = (requestedAttackType === 'light' || requestedAttackType === 'heavy' || requestedAttackType === 'normal')
+            ? requestedAttackType
+            : 'normal';
 
         p.swinging = true;
         p.animation = 'swing';
@@ -272,84 +305,57 @@ io.on('connection', (socket) => {
         const dist = Math.hypot(ball.x - p.x, ball.y - p.y);
 
         // SERVE
-        if (ball.state === 'serve' && serverPlayer === p.paddleIndex && dist < HIT_ZONE_RADIUS) {
+        if (ball.state === 'serve' && serverPlayer === p.paddleIndex && dist <= HIT_ZONE_RADIUS) {
             ball.state = 'play';
-            ball.z = 70; // Higher toss
-            ball.dz = 10; // More upward velocity
 
-            // Powerful serve based on attack type
-            let servePower;
-            if (attackType === 'light') {
-                servePower = 10 + Math.random() * 2; // Controlled serve
-            } else if (attackType === 'heavy') {
-                servePower = 15 + Math.random() * 3; // Powerful serve
-            } else {
-                servePower = 12 + Math.random() * 2; // Normal serve
-            }
+            const serveProfile = SERVE_PROFILES[attackType] || SERVE_PROFILES.normal;
+            ball.z = serveProfile.tossZ;
+            ball.dz = serveProfile.tossDz;
 
+            // More deterministic serve speeds (tiny randomness only in angle)
+            const servePower = serveProfile.power;
             ball.dy = p.paddleIndex === 1 ? servePower : -servePower;
-            ball.dx = (Math.random() - 0.5) * (attackType === 'heavy' ? 5 : 3);
+            ball.dx = (Math.random() - 0.5) * (attackType === 'heavy' ? 4 : 2.5);
             ball.lastHitBy = p.paddleIndex;
             rallyCount = 0;
             return;
         }
 
         // RALLY HIT
-        if (ball.state === 'play' && dist < HIT_ZONE_RADIUS && ball.z < 120) {
+        if (ball.state === 'play' && dist <= HIT_ZONE_RADIUS && ball.z < 120) {
             // Prevent self-double-hit
             if (ball.lastHitBy === p.paddleIndex) return;
 
             rallyCount++;
             ball.lastHitBy = p.paddleIndex;
 
-            // Power and arc based on attack type
-            let power, arc;
-
-            if (attackType === 'light') {
-                // Light attack: more control, less power, higher arc
-                power = 7 + Math.random() * 2;
-                arc = 5 + Math.random() * 2;
-            } else if (attackType === 'heavy') {
-                // Heavy attack: high power, lower arc, less accuracy
-                power = 12 + Math.random() * 4;
-                arc = 3 + Math.random() * 2;
-            } else {
-                // Normal attack: balanced
-                power = 9 + Math.random() * 3;
-                arc = 4 + Math.random() * 3;
-            }
-
-            ball.dz = arc;
+            const profile = SHOT_PROFILES[attackType] || SHOT_PROFILES.normal;
+            ball.dz = profile.arc;
 
             // Direction
             if (p.paddleIndex === 1) {
-                ball.dy = power; // Hit towards P2
+                ball.dy = profile.power; // Hit towards P2
             } else {
-                ball.dy = -power; // Hit towards P1
+                ball.dy = -profile.power; // Hit towards P1
             }
 
             // Angle based on position relative to player
             const angleX = (ball.x - p.x) / HIT_ZONE_RADIUS;
 
-            // Heavy attacks have more spread/less control
-            if (attackType === 'heavy') {
-                ball.dx = angleX * 8 + (Math.random() - 0.5) * 3;
-            } else if (attackType === 'light') {
-                ball.dx = angleX * 5;
-            } else {
-                ball.dx = angleX * 6;
-            }
+            // Angle + (optional) jitter
+            ball.dx = angleX * profile.dxScale + (Math.random() - 0.5) * profile.dxJitter;
 
-            // Speed cap
+            // Increase speed slightly each rally (apply before capping for consistency)
+            const speedBoost = Math.min(1 + (rallyCount * 0.02), 1.3);
+            ball.dx *= speedBoost;
+            ball.dy *= speedBoost;
+
+            // Speed cap (after boost)
             const speed = Math.hypot(ball.dx, ball.dy);
             if (speed > MAX_BALL_SPEED) {
                 ball.dx = (ball.dx / speed) * MAX_BALL_SPEED;
                 ball.dy = (ball.dy / speed) * MAX_BALL_SPEED;
             }
-
-            // Increase speed slightly each rally
-            const speedBoost = 1 + (rallyCount * 0.02);
-            ball.dy *= Math.min(speedBoost, 1.3);
         }
     });
 });

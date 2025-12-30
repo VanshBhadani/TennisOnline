@@ -9,7 +9,15 @@ const NET_Y = COURT_HEIGHT / 2;
 
 let paddleIndex = -1;
 let gameState = null;
+let latestGameState = null;
 let particleEffects = [];
+
+// Interpolation state
+// Lower = more responsive (less perceived delay) but can be slightly more jittery.
+// At 30Hz updates (~33ms), ~50-70ms usually keeps two snapshots available.
+const INTERPOLATION_DELAY_MS = 60;
+const snapshots = []; // { t: number (performance.now), state: object }
+let animationStarted = false;
 
 // Input state
 const keys = {
@@ -38,9 +46,16 @@ socket.on('spectator', () => {
 });
 
 socket.on('gameState', (state) => {
-    gameState = state;
-    updateScoreboard();
-    requestAnimationFrame(render);
+    latestGameState = state;
+    snapshots.push({ t: performance.now(), state });
+    if (snapshots.length > 3) snapshots.shift();
+
+    updateScoreboard(latestGameState);
+
+    if (!animationStarted) {
+        animationStarted = true;
+        requestAnimationFrame(animationLoop);
+    }
 });
 
 socket.on('point', (data) => {
@@ -52,10 +67,10 @@ function updateStatus(text) {
     document.getElementById('status-text').innerText = text;
 }
 
-function updateScoreboard() {
-    if (!gameState) return;
-    const p1 = Object.values(gameState.players).find(p => p.paddleIndex === 1);
-    const p2 = Object.values(gameState.players).find(p => p.paddleIndex === 2);
+function updateScoreboard(state) {
+    if (!state) return;
+    const p1 = Object.values(state.players).find(p => p.paddleIndex === 1);
+    const p2 = Object.values(state.players).find(p => p.paddleIndex === 2);
 
     // Show your own score first (at bottom of your view)
     if (paddleIndex === 1) {
@@ -66,32 +81,113 @@ function updateScoreboard() {
         document.getElementById('s2').innerText = p1?.score || 0;
     }
 
-    document.getElementById('rally').innerText = gameState.rallyCount || 0;
+    document.getElementById('rally').innerText = state.rallyCount || 0;
+}
+
+function lerp(a, b, t) {
+    return a + (b - a) * t;
+}
+
+function interpolateState(a, b, t) {
+    const interpolatedBall = {
+        ...b.ball,
+        x: lerp(a.ball.x, b.ball.x, t),
+        y: lerp(a.ball.y, b.ball.y, t),
+        z: lerp(a.ball.z, b.ball.z, t)
+    };
+
+    const interpolatedPlayers = {};
+    const aPlayers = a.players || {};
+    const bPlayers = b.players || {};
+
+    Object.keys(bPlayers).forEach((id) => {
+        const bp = bPlayers[id];
+        const ap = aPlayers[id];
+        if (!ap) {
+            interpolatedPlayers[id] = bp;
+            return;
+        }
+
+        interpolatedPlayers[id] = {
+            ...bp,
+            x: lerp(ap.x, bp.x, t),
+            y: lerp(ap.y, bp.y, t)
+        };
+    });
+
+    return {
+        ...b,
+        ball: interpolatedBall,
+        players: interpolatedPlayers
+    };
+}
+
+function getInterpolatedGameState(now) {
+    if (snapshots.length === 0) return null;
+    if (snapshots.length === 1) return snapshots[0].state;
+
+    const renderTime = now - INTERPOLATION_DELAY_MS;
+
+    // If we're before the first snapshot or after the last, just use the closest.
+    if (renderTime <= snapshots[0].t) return snapshots[0].state;
+    if (renderTime >= snapshots[snapshots.length - 1].t) return snapshots[snapshots.length - 1].state;
+
+    // Find bracketing snapshots.
+    for (let i = 0; i < snapshots.length - 1; i++) {
+        const s0 = snapshots[i];
+        const s1 = snapshots[i + 1];
+        if (renderTime >= s0.t && renderTime <= s1.t) {
+            const span = s1.t - s0.t;
+            const t = span > 0 ? (renderTime - s0.t) / span : 1;
+            return interpolateState(s0.state, s1.state, Math.max(0, Math.min(1, t)));
+        }
+    }
+
+    return snapshots[snapshots.length - 1].state;
+}
+
+function animationLoop() {
+    const now = performance.now();
+    const state = getInterpolatedGameState(now);
+    if (state) {
+        gameState = state;
+        render();
+    }
+    requestAnimationFrame(animationLoop);
 }
 
 // Keyboard
 window.addEventListener('keydown', (e) => {
-    if (keys.hasOwnProperty(e.key)) {
-        if (!keys[e.key]) { // First press
-            keys[e.key] = true;
+    const key = (typeof e.key === 'string' && e.key.length === 1)
+        ? e.key.toLowerCase()
+        : e.key;
 
-            // Handle attacks
-            if (e.key === ' ') {
-                socket.emit('swing', { attackType: 'normal' });
-                e.preventDefault();
-            } else if (e.key === 'j') {
-                socket.emit('swing', { attackType: 'light' });
-                e.preventDefault();
-            } else if (e.key === 'k') {
-                socket.emit('swing', { attackType: 'heavy' });
-                e.preventDefault();
-            }
+    if (!Object.prototype.hasOwnProperty.call(keys, key)) return;
+
+    // Handle attacks (use both key and code for reliability)
+    // Note: attacks are allowed to spam (repeat keydown / holding key).
+    if (paddleIndex === 1 || paddleIndex === 2) {
+        if (key === ' ' || e.code === 'Space') {
+            socket.emit('swing', { attackType: 'normal' });
+            e.preventDefault();
+        } else if (key === 'j' || e.code === 'KeyJ') {
+            socket.emit('swing', { attackType: 'light' });
+            e.preventDefault();
+        } else if (key === 'k' || e.code === 'KeyK') {
+            socket.emit('swing', { attackType: 'heavy' });
+            e.preventDefault();
         }
     }
+
+    // Track key state for movement and UI
+    keys[key] = true;
 });
 
 window.addEventListener('keyup', (e) => {
-    if (keys.hasOwnProperty(e.key)) keys[e.key] = false;
+    const key = (typeof e.key === 'string' && e.key.length === 1)
+        ? e.key.toLowerCase()
+        : e.key;
+    if (Object.prototype.hasOwnProperty.call(keys, key)) keys[key] = false;
 });
 
 // Movement loop
@@ -259,11 +355,29 @@ function drawPlayers() {
 
         // Racket
         if (p.swinging) {
+            // Draw the swing arc in screen-space so it always faces the net
+            // (camera flip shouldn't invert the racket direction).
+            const isFlipped = paddleIndex === 1;
+            const screenX = isFlipped ? (COURT_WIDTH - p.x) : p.x;
+            const screenY = isFlipped ? (COURT_HEIGHT - p.y) : p.y;
+            const netScreenY = isFlipped ? (COURT_HEIGHT - NET_Y) : NET_Y;
+
+            const playerBelowNet = screenY > netScreenY;
+
+            // Canvas arc angles increase clockwise:
+            // 0..PI draws the bottom half, PI..2PI draws the top half.
+            // Player below net should swing upward (top half); player above net swings downward (bottom half).
+            const start = playerBelowNet ? Math.PI : 0;
+            const end = playerBelowNet ? Math.PI * 2 : Math.PI;
+
+            ctx.save();
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
             ctx.strokeStyle = 'white';
             ctx.lineWidth = 4;
             ctx.beginPath();
-            ctx.arc(p.x, p.y, 35, 0, Math.PI);
+            ctx.arc(screenX, screenY, 35, start, end);
             ctx.stroke();
+            ctx.restore();
         } else {
             ctx.strokeStyle = '#34495e';
             ctx.lineWidth = 3;
